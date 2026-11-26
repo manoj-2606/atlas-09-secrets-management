@@ -1,0 +1,310 @@
+########################################
+# Atlas-09: Secrets Management
+# Deploy Pipeline — 9 Stages
+# P9 Differentiator: AzurePowerShell@5 for KV rotation
+########################################
+trigger: none
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+  - group: atlas-09-vars
+  - name: serviceConnection
+    value: 'MI-ADO-API'
+  - name: terraformVersion
+    value: '1.9.8'
+
+resources:
+  repositories:
+    - repository: app
+      type: git
+      name: Atlas-Platform/atlas-platform-app
+      ref: main
+
+stages:
+  # ===== Stage 1: Bootstrap =====
+  - stage: Bootstrap
+    displayName: 'Bootstrap Backend'
+    jobs:
+      - job: bootstrap
+        displayName: 'Create TF Backend'
+        steps:
+          - task: AzureCLI@2
+            displayName: 'Ensure storage account'
+            inputs:
+              azureSubscription: $(serviceConnection)
+              scriptType: bash
+              addSpnToEnvironment: true
+              scriptLocation: inlineScript
+              inlineScript: |
+                az group create \
+                  --name rg-atlas-tfstate \
+                  --location centralindia \
+                  --tags project=atlas-tfstate managed-by=azure-devops
+
+                az storage account create \
+                  --name atlastfstate2606 \
+                  --resource-group rg-atlas-tfstate \
+                  --location centralindia \
+                  --sku Standard_LRS \
+                  --kind StorageV2 \
+                  --allow-blob-public-access false
+
+                az storage container create \
+                  --name tfstate \
+                  --account-name atlastfstate2606 \
+                  --auth-mode login
+
+  # ===== Stage 2: Infrastructure =====
+  - stage: Infrastructure
+    displayName: 'Provision Infrastructure'
+    dependsOn: Bootstrap
+    jobs:
+      - deployment: infra
+        displayName: 'Terraform Apply'
+        environment: 'atlas-09-deploy'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - task: TerraformInstaller@1
+                  displayName: 'Install Terraform'
+                  inputs:
+                    terraformVersion: $(terraformVersion)
+
+                - task: AzureCLI@2
+                  name: infra
+                  displayName: 'Run infra.sh'
+                  inputs:
+                    azureSubscription: $(serviceConnection)
+                    scriptType: bash
+                    addSpnToEnvironment: true
+                    scriptLocation: scriptPath
+                    scriptPath: '$(Build.SourcesDirectory)/scripts/infra.sh'
+
+  # ===== Stage 3a: Build (parallel with InstallCSIDriver) =====
+  - stage: Build
+    displayName: 'Build & Push Image'
+    dependsOn: Infrastructure
+    jobs:
+      - job: build
+        displayName: 'Docker Build + Trivy'
+        variables:
+          RG_NAME: $[stageDependencies.Infrastructure.infra.outputs['infra.infra.RG_NAME']]
+          ACR_SERVER: $[stageDependencies.Infrastructure.infra.outputs['infra.infra.ACR_SERVER']]
+          ACR_NAME: $[stageDependencies.Infrastructure.infra.outputs['infra.infra.ACR_NAME']]
+        steps:
+          - checkout: self
+          - checkout: app
+
+          - task: AzureCLI@2
+            displayName: 'Run build.sh'
+            inputs:
+              azureSubscription: $(serviceConnection)
+              scriptType: bash
+              addSpnToEnvironment: true
+              scriptLocation: scriptPath
+              scriptPath: '$(Build.SourcesDirectory)/atlas-09-secrets-management/scripts/build.sh'
+              arguments: '$(ACR_SERVER) $(ACR_NAME) $(RG_NAME) $(Build.BuildId)'
+
+  # ===== Stage 3b: Install CSI Driver (parallel with Build) =====
+  - stage: InstallCSIDriver
+    displayName: 'Install CSI Secrets Store Driver'
+    dependsOn: Infrastructure
+    jobs:
+      - job: csidriver
+        displayName: 'Helm Install CSI Driver + Azure Provider'
+        variables:
+          RG_NAME: $[stageDependencies.Infrastructure.infra.outputs['infra.infra.RG_NAME']]
+          AKS_NAME: $[stageDependencies.Infrastructure.infra.outputs['infra.infra.AKS_NAME']]
+        steps:
+          - checkout: self
+
+          - task: AzureCLI@2
+            displayName: 'Run install-csi-driver.sh'
+            inputs:
+              azureSubscription: $(serviceConnection)
+              scriptType: bash
+              addSpnToEnvironment: true
+              scriptLocation: scriptPath
+              scriptPath: '$(Build.SourcesDirectory)/scripts/install-csi-driver.sh'
+              arguments: '$(AKS_NAME) $(RG_NAME)'
+
+  # ===== Stage 4: Deploy App =====
+  - stage: DeployApp
+    displayName: 'Deploy App with Secrets Volume'
+    dependsOn:
+      - Infrastructure
+      - Build
+      - InstallCSIDriver
+    jobs:
+      - job: deploy
+        displayName: 'Helm upgrade app'
+        variables:
+          RG_NAME: $[stageDependencies.Infrastructure.infra.outputs['infra.infra.RG_NAME']]
+          ACR_SERVER: $[stageDependencies.Infrastructure.infra.outputs['infra.infra.ACR_SERVER']]
+          AKS_NAME: $[stageDependencies.Infrastructure.infra.outputs['infra.infra.AKS_NAME']]
+          KV_NAME: $[stageDependencies.Infrastructure.infra.outputs['infra.infra.KV_NAME']]
+          TF_TENANT_ID: $[stageDependencies.Infrastructure.infra.outputs['infra.infra.TF_TENANT_ID']]
+          IDENTITY_CLIENT_ID: $[stageDependencies.Infrastructure.infra.outputs['infra.infra.IDENTITY_CLIENT_ID']]
+        steps:
+          - checkout: self
+
+          - task: AzureCLI@2
+            displayName: 'Run deploy-app.sh'
+            inputs:
+              azureSubscription: $(serviceConnection)
+              scriptType: bash
+              addSpnToEnvironment: true
+              scriptLocation: scriptPath
+              scriptPath: '$(Build.SourcesDirectory)/scripts/deploy-app.sh'
+              arguments: '$(AKS_NAME) $(RG_NAME) $(ACR_SERVER) $(Build.BuildId) $(KV_NAME) $(TF_TENANT_ID) $(IDENTITY_CLIENT_ID)'
+
+  # ===== Stage 5: Verify Secrets =====
+  - stage: VerifySecrets
+    displayName: 'Verify Mounted Secrets'
+    dependsOn:
+      - Infrastructure
+      - DeployApp
+    jobs:
+      - job: verify
+        displayName: 'kubectl exec verify'
+        variables:
+          RG_NAME: $[stageDependencies.Infrastructure.infra.outputs['infra.infra.RG_NAME']]
+          AKS_NAME: $[stageDependencies.Infrastructure.infra.outputs['infra.infra.AKS_NAME']]
+        steps:
+          - checkout: self
+
+          - task: AzureCLI@2
+            displayName: 'Run verify-secrets.sh'
+            inputs:
+              azureSubscription: $(serviceConnection)
+              scriptType: bash
+              addSpnToEnvironment: true
+              scriptLocation: scriptPath
+              scriptPath: '$(Build.SourcesDirectory)/scripts/verify-secrets.sh'
+              arguments: '$(AKS_NAME) $(RG_NAME)'
+
+  # ===== Stage 6: Rotate Secret =====
+  # P9 DIFFERENTIATOR: AzurePowerShell@5 for KV ops + AzureCLI@2 bash for kubectl verify
+  - stage: RotateSecret
+    displayName: 'Secret Rotation (PowerShell + Bash)'
+    dependsOn:
+      - Infrastructure
+      - VerifySecrets
+    jobs:
+      - job: rotate
+        displayName: 'Rotate & Verify'
+        variables:
+          RG_NAME: $[stageDependencies.Infrastructure.infra.outputs['infra.infra.RG_NAME']]
+          AKS_NAME: $[stageDependencies.Infrastructure.infra.outputs['infra.infra.AKS_NAME']]
+          KV_NAME: $[stageDependencies.Infrastructure.infra.outputs['infra.infra.KV_NAME']]
+        steps:
+          - checkout: self
+
+          # Step 1: PowerShell — Update secret in Key Vault
+          - task: AzurePowerShell@5
+            name: rotate
+            displayName: 'Rotate secret (PowerShell)'
+            inputs:
+              azureSubscription: $(serviceConnection)
+              azurePowerShellVersion: LatestVersion
+              ScriptType: FilePath
+              ScriptPath: '$(Build.SourcesDirectory)/scripts/rotate-secret.ps1'
+              ScriptArguments: '-KeyVaultName "$(KV_NAME)" -SecretName "db-connection-string"'
+
+          # Step 2: Bash — Wait for CSI rotation poll + verify pod mount
+          - task: AzureCLI@2
+            displayName: 'Verify rotation in pod (Bash)'
+            inputs:
+              azureSubscription: $(serviceConnection)
+              scriptType: bash
+              addSpnToEnvironment: true
+              scriptLocation: inlineScript
+              inlineScript: |
+                echo "=== Waiting for CSI driver rotation poll ==="
+                echo "CSI driver polls every 30s — waiting 60s for safety margin"
+                sleep 60
+
+                az aks get-credentials \
+                  --resource-group "$(RG_NAME)" \
+                  --name "$(AKS_NAME)" \
+                  --overwrite-existing
+
+                POD_NAME=$(kubectl get pod -n atlas-09 \
+                  -l app.kubernetes.io/name=atlas-platform \
+                  -o jsonpath='{.items[0].metadata.name}')
+
+                echo "--- Reading rotated secret from pod mount ---"
+                MOUNTED_VALUE=$(kubectl exec -n atlas-09 "${POD_NAME}" -- \
+                  cat /mnt/secrets/db-connection-string)
+
+                EXPECTED_PREFIX="rotated-db-connection-string-"
+                echo "Mounted value: ${MOUNTED_VALUE}"
+
+                if [[ "${MOUNTED_VALUE}" == ${EXPECTED_PREFIX}* ]]; then
+                  echo "PASS ✓ — Pod picked up rotated secret without restart!"
+                  echo "  Value starts with: ${EXPECTED_PREFIX}"
+                else
+                  echo "FAIL ✗ — Pod still has old secret value"
+                  echo "  Expected prefix: ${EXPECTED_PREFIX}"
+                  echo "  Got: ${MOUNTED_VALUE}"
+                  exit 1
+                fi
+
+  # ===== Stage 7: Final Verify =====
+  - stage: Verify
+    displayName: 'Final Verification'
+    dependsOn:
+      - Infrastructure
+      - RotateSecret
+    jobs:
+      - job: verify
+        displayName: 'Verify everything'
+        variables:
+          RG_NAME: $[stageDependencies.Infrastructure.infra.outputs['infra.infra.RG_NAME']]
+          AKS_NAME: $[stageDependencies.Infrastructure.infra.outputs['infra.infra.AKS_NAME']]
+          KV_NAME: $[stageDependencies.Infrastructure.infra.outputs['infra.infra.KV_NAME']]
+        steps:
+          - checkout: self
+
+          - task: AzureCLI@2
+            displayName: 'Final checks'
+            inputs:
+              azureSubscription: $(serviceConnection)
+              scriptType: bash
+              addSpnToEnvironment: true
+              scriptLocation: inlineScript
+              inlineScript: |
+                az aks get-credentials \
+                  --resource-group "$(RG_NAME)" \
+                  --name "$(AKS_NAME)" \
+                  --overwrite-existing
+
+                echo "=== Atlas-09: Final Verification ==="
+                echo ""
+                echo "--- CSI Driver Pods ---"
+                kubectl get pods -n kube-system | grep secrets-store
+                echo ""
+                echo "--- SecretProviderClass ---"
+                kubectl get secretproviderclass -n atlas-09
+                echo ""
+                echo "--- App Pods ---"
+                kubectl get pods -n atlas-09
+                echo ""
+                echo "--- App Service ---"
+                kubectl get svc -n atlas-09
+                echo ""
+                echo "--- Key Vault Secrets ---"
+                az keyvault secret list \
+                  --vault-name "$(KV_NAME)" \
+                  --query "[].{Name:name, Enabled:attributes.enabled}" \
+                  --output table
+                echo ""
+                echo "--- Service Account ---"
+                kubectl get sa atlas-platform-sa -n atlas-09 -o yaml | head -20
+                echo ""
+                echo "=== P9 Verification Complete ==="
