@@ -1,0 +1,77 @@
+########################################
+# Helm Values — Atlas Platform (P9)
+# Key Vault CSI + Workload Identity + Volume Mounts
+########################################
+
+replicaCount: 1
+
+image:
+  repository: ""  # Set by pipeline: ACR_LOGIN_SERVER/atlas-platform-app
+  tag: ""         # Set by pipeline: BUILD_BUILDID
+  pullPolicy: IfNotPresent
+
+service:
+  type: ClusterIP
+  port: 80
+  targetPort: 8000
+
+# Service Account for Workload Identity
+serviceAccount:
+  name: "atlas-platform-sa"
+
+# SecretProviderClass configuration (set by pipeline)
+secretProvider:
+  keyvaultName: ""
+  tenantId: ""
+  clientId: ""
+
+# Secrets volume mount path
+secretsMountPath: "/mnt/secrets"
+
+# Resource limits
+resources:
+  requests:
+    cpu: "100m"
+    memory: "128Mi"
+  limits:
+    cpu: "250m"
+    memory: "256Mi"
+
+# Security context (non-root)
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+
+# Probes — B2s-safe generous timeouts
+livenessProbe:
+  httpGet:
+    path: /health
+    port: 8000
+  initialDelaySeconds: 30
+  periodSeconds: 15
+  timeoutSeconds: 5
+  failureThreshold: 5
+
+readinessProbe:
+  httpGet:
+    path: /health
+    port: 8000
+  initialDelaySeconds: 10
+  periodSeconds: 10
+  timeoutSeconds: 5
+  failureThreshold: 5
+
+# Labels (Kyverno-compliant from P8)
+labels:
+  app.kubernetes.io/name: "atlas-platform"
+  app.kubernetes.io/managed-by: "helm"
+
+# Config
+config:
+  APP_NAME: "atlas-platform-app"
+  APP_VERSION: "1.0.0"
+  ENVIRONMENT: "dev"
+  PROJECT: "atlas-09-secrets-management"
+  SECRETS_MOUNT_PATH: "/mnt/secrets"
