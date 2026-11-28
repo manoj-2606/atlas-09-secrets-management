@@ -428,10 +428,6 @@ P9 introduces **AzurePowerShell@5** for Key Vault secret operations, mixed with 
 
 ![Workload Identity](docs/workload-identity.png)
 
-**App /secrets-status — endpoint showing mounted secret keys:**
-
-![App Secrets Status](docs/app-secrets-status.png)
-
 ## Versus Previous Projects
 
 | Aspect | P1 | P2 | P3 | P4 | P5 | P6 | P7 | P8 | **P9** |
@@ -481,9 +477,16 @@ External Secrets Operator:
 
 | # | Stage | Error | Root Cause | Fix | Time Lost |
 |---|-------|-------|------------|-----|-----------|
-| 1 | | | | | |
+| 1 | InstallCSIDriver | `ServiceAccount "secrets-store-csi-driver" in namespace "kube-system" exists and cannot be imported into the current release: invalid ownership metadata; annotation validation error: key "meta.helm.sh/release-name" must equal "azure-kv-provider": current value is "csi-secrets-store"` | The Azure KV Provider Helm chart bundles the CSI driver as a subchart dependency. Since the CSI driver was already installed as a separate release (`csi-secrets-store`), the provider chart tried to create a ServiceAccount that already existed and was owned by a different Helm release. Helm enforces ownership — two releases cannot manage the same resource. | Added `--set "secrets-store-csi-driver.install=false"` to the Azure KV Provider Helm install command, telling it to skip installing its bundled CSI driver subchart since we already installed it separately. | ~10 min |
+| 2 | Build | `trivy: command not found` (exit code 127) | Trivy is not pre-installed on the Azure DevOps `ubuntu-latest` hosted agent. The `build.sh` script assumed it was available in PATH. | Added Trivy installation step in `build.sh` before the scan: `curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh \| sh -s -- -b /usr/local/bin` | ~5 min |
+| 3 | DeployApp | `resource Deployment/atlas-09/atlas-platform-atlas-platform not ready. status: InProgress, message: Available: 0/1` — Pod stuck in `ContainerCreating` | CSI Secrets Store volume mount failed. The Azure KV Provider could not authenticate to Key Vault because the CSI driver was not configured to request and forward projected Service Account tokens to the provider. Error: `failed to build auth config for mode None: failed to parse workload identity tokens, error: service account tokens not found` | Added `--set "tokenRequests[0].audience=api://AzureADTokenExchange"` to the CSI driver Helm install. This tells the driver to request a projected SA token with the correct audience (matching the Federated Identity Credential) and pass it to the Azure provider for OIDC authentication. | ~30 min |
+| 4 | InstallCSIDriver | `server-side apply failed for object kube-system/azure-kv-provider-csi-secrets-store-provider-azure apps/v1, Kind=DaemonSet: .spec.template.metadata.labels.azure.workload.identity/use: expected string, got &value.valueUnstructured{Value:true}` | The `--set` flag passed the label value `true` as a boolean instead of a string. Kubernetes labels must be strings. The dot-separated label key `azure.workload.identity/use` also needed proper escaping. | Changed `--set` to `--set-string` for the pod label: `--set-string "linux.podLabels.azure\.workload\.identity/use=true"`. `--set-string` forces Helm to treat the value as a string `"true"` instead of boolean `true`. | ~10 min |
+| 5 | DeployApp | `resource Deployment/atlas-09/atlas-platform-atlas-platform not ready. status: InProgress, message: Pending termination: 1` | Old pods from previous failed deployments were stuck in `Terminating` state, blocking the new rollout from proceeding within the 300s Helm timeout. | Force deleted all stuck pods: `kubectl delete pods -n atlas-09 --all --force --grace-period=0` and also deleted the stuck deployment: `kubectl delete deployment -n atlas-09 --all --force --grace-period=0`. Cleaned namespace before re-running pipeline. | ~10 min |
+| 6 | Post-Deploy (Manual) | `/secrets-status` endpoint returned HTTP 404 | The `atlas-platform-app` application does not implement a `/secrets-status` endpoint. It was documented in the README as expected evidence but was never built into the app code. | Replaced the screenshot evidence with `kubectl exec -- ls /mnt/secrets/` output, which proves the same thing — all 3 secret files are mounted and accessible inside the pod. Updated README accordingly. | ~5 min |
 
-*POST-EXECUTION: Fill in actual errors encountered during pipeline execution*
+**Total debugging time: ~70 minutes**
+
+**Key Takeaway:** The hardest error was #3 — the CSI driver's `tokenRequests` configuration. The CSI Secrets Store Driver does not automatically forward Service Account tokens to providers. When using Workload Identity, the driver must be explicitly told to request a projected token with the correct audience (`api://AzureADTokenExchange`) so the Azure provider can perform OIDC token exchange with Azure AD. Without this, the provider receives no token and cannot authenticate to Key Vault, even though the pod itself has the correct Workload Identity labels and annotations. This is poorly documented and is a common pitfall when combining CSI Secrets Store Driver + Workload Identity on AKS.
 
 ## Interview Summary
 
