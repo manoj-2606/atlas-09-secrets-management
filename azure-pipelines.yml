@@ -9,7 +9,6 @@ pool:
   vmImage: 'ubuntu-latest'
 
 variables:
-  - group: atlas-09-vars
   - name: serviceConnection
     value: 'MI-ADO-API'
   - name: terraformVersion
