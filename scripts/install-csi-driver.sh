@@ -41,6 +41,7 @@ helm repo update
 helm upgrade --install azure-kv-provider \
   csi-secrets-store-provider-azure/csi-secrets-store-provider-azure \
   --namespace kube-system \
+  --set "secrets-store-csi-driver.install=false" \
   --wait \
   --timeout 300s
 
