@@ -45,6 +45,7 @@ cd "${APP_DIR}"
 docker build -t "${IMAGE_TAG}" .
 
 echo "--- Trivy scan ---"
+curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
 trivy image \
   --severity HIGH,CRITICAL \
   --exit-code 0 \
