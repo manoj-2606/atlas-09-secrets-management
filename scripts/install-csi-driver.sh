@@ -42,6 +42,7 @@ helm upgrade --install azure-kv-provider \
   csi-secrets-store-provider-azure/csi-secrets-store-provider-azure \
   --namespace kube-system \
   --set "secrets-store-csi-driver.install=false" \
+  --set "linux.podLabels.azure\.workload\.identity/use=true" \
   --wait \
   --timeout 300s
 
