@@ -38,11 +38,13 @@ helm repo add csi-secrets-store-provider-azure \
   https://azure.github.io/secrets-store-csi-driver-provider-azure/charts
 helm repo update
 
-helm upgrade --install azure-kv-provider \
-  csi-secrets-store-provider-azure/csi-secrets-store-provider-azure \
+helm upgrade --install csi-secrets-store \
+  secrets-store-csi-driver/secrets-store-csi-driver \
   --namespace kube-system \
-  --set "secrets-store-csi-driver.install=false" \
-  --set-string "linux.podLabels.azure\.workload\.identity/use=true" \
+  --set syncSecret.enabled=true \
+  --set enableSecretRotation=true \
+  --set rotationPollInterval=30s \
+  --set "tokenRequests[0].audience=api://AzureADTokenExchange" \
   --wait \
   --timeout 300s
 
